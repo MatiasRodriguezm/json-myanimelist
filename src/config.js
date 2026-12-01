@@ -20,6 +20,7 @@ export const config = {
     root: rootDir,
     data: path.join(rootDir, "data"),
     anime: path.join(rootDir, "data", "anime"),
+    reviews: path.join(rootDir, "data", "reviews"),
     genres: path.join(rootDir, "data", "genres"),
     themes: path.join(rootDir, "data", "themes"),
     producersDir: path.join(rootDir, "data", "producers"),

@@ -181,6 +181,25 @@ export function createExpressApp(collector = null, malClient = new MalClient()) 
     }
   });
 
+  // 3b. Endpoint de reseñas cacheadas por anime
+  app.get("/api/anime/:id/reviews", async (req, res) => {
+    const animeId = Number(req.params.id);
+    if (!animeId || Number.isNaN(animeId) || animeId <= 0) {
+      return res.status(400).json({ error: "INVALID_ID", message: "ID de anime inválido." });
+    }
+
+    try {
+      const cached = await Storage.loadAnimeReviews(animeId);
+      if (!cached) {
+        return res.status(404).json({ error: "REVIEWS_NOT_FOUND", message: `No hay reseñas cacheadas para el anime ${animeId}.` });
+      }
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      return res.json(cached);
+    } catch (err) {
+      return res.status(500).json({ error: "INTERNAL_ERROR", message: err.message });
+    }
+  });
+
   // 4. Endpoint para forzar sincronización manual
   app.post("/api/sync", async (req, res) => {
     if (config.syncApiKey) {

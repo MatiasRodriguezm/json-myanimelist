@@ -15,6 +15,7 @@ export class Storage {
   static async initDirectories() {
     await fs.mkdir(config.paths.data, { recursive: true });
     await fs.mkdir(config.paths.anime, { recursive: true });
+    if (config.paths.reviews) await fs.mkdir(config.paths.reviews, { recursive: true });
     if (config.paths.genres) await fs.mkdir(config.paths.genres, { recursive: true });
     if (config.paths.themes) await fs.mkdir(config.paths.themes, { recursive: true });
   }
@@ -87,6 +88,24 @@ export class Storage {
     const id = Number(animeId);
     if (memoryCache.anime.has(id)) return true;
     const filePath = path.join(config.paths.anime, `${id}.json`);
+    return fsSync.existsSync(filePath);
+  }
+
+  static async saveAnimeReviews(animeId, reviewsData) {
+    const id = Number(animeId);
+    const filePath = path.join(config.paths.reviews, `${id}.json`);
+    await this.writeJsonAtomic(filePath, reviewsData);
+  }
+
+  static async loadAnimeReviews(animeId) {
+    const id = Number(animeId);
+    const filePath = path.join(config.paths.reviews, `${id}.json`);
+    return await this.readJsonSafe(filePath);
+  }
+
+  static hasAnimeReviews(animeId) {
+    const id = Number(animeId);
+    const filePath = path.join(config.paths.reviews, `${id}.json`);
     return fsSync.existsSync(filePath);
   }
 
