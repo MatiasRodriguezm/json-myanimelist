@@ -91,6 +91,23 @@ async function trimExistingProgressionFiles() {
   }
 }
 
+function mergeEpisodes(existingEps, incomingEps, maxEpisodes = 0) {
+  const byEp = new Map();
+  for (const item of [...(existingEps || []), ...(incomingEps || [])]) {
+    const ep = Number(item?.ep);
+    const score = Number(item?.score);
+    const votes = Number(item?.votes || 0);
+    if (!Number.isFinite(ep) || ep <= 0 || !Number.isFinite(score) || score <= 0) continue;
+    if (maxEpisodes > 0 && ep > maxEpisodes) continue;
+    byEp.set(ep, {
+      ep,
+      score: Math.round(score * 100) / 100,
+      votes: Number.isFinite(votes) && votes > 0 ? Math.trunc(votes) : 0,
+    });
+  }
+  return Array.from(byEp.values()).sort((a, b) => a.ep - b.ep);
+}
+
 async function syncCurrentSeason() {
   console.log("[ProgressionSync] Sincronizando temporada actual desde /anime/current-anime...");
   const res = await fetchJsonWithRetry(`${ANIME_STATS_BASE}/anime/current-anime`);
@@ -105,13 +122,25 @@ async function syncCurrentSeason() {
     const malId = Number(anime?.malId);
     if (!malId || Number.isNaN(malId)) continue;
     const maxEpisodes = (await getExpectedEpisodeCount(malId)) || Number(anime?.episodes || 0);
-    const eps = normalizeEpisodes(anime, maxEpisodes);
-    if (eps.length === 0) continue;
+    const currentEps = normalizeEpisodes(anime, maxEpisodes);
+    const existing = await Storage.loadAnimeProgression(malId);
+    let mergedEps = mergeEpisodes(existing?.eps, currentEps, maxEpisodes);
+
+    if (mergedEps.length > 0 && mergedEps[0].ep > 1) {
+      const fullRes = await fetchJsonWithRetry(`${ANIME_STATS_BASE}/anime/show/${malId}`);
+      if (fullRes && !fullRes.error && fullRes.data?.anime) {
+        const fullEps = normalizeEpisodes(fullRes.data.anime, maxEpisodes);
+        mergedEps = mergeEpisodes(fullEps, mergedEps, maxEpisodes);
+      }
+      await sleep(DELAY_MS);
+    }
+
+    if (mergedEps.length === 0) continue;
 
     await Storage.saveAnimeProgression(malId, {
       malId,
       updatedAt: new Date().toISOString(),
-      eps,
+      eps: mergedEps,
     });
     saved++;
   }
@@ -137,7 +166,12 @@ export async function syncAnimeProgression() {
   for (const file of jsonFiles) {
     const id = Number(path.basename(file, ".json"));
     if (!id || Number.isNaN(id)) continue;
-    if (Storage.hasAnimeProgression(id)) continue;
+    if (Storage.hasAnimeProgression(id)) {
+      const existing = await Storage.loadAnimeProgression(id);
+      if (existing?.eps?.length > 0 && existing.eps[0].ep <= 1) {
+        continue;
+      }
+    }
 
     const missingTs = Number(missingMap[String(id)] || 0);
     if (missingTs > 0 && now - missingTs < MISSING_TTL_MS) {
