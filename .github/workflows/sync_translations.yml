@@ -1,9 +1,10 @@
 name: Sincronizar Traducciones del Catálogo
 
 on:
-  schedule:
-    # Se ejecuta cada 6 horas, 30 minutos después del catálogo principal
-    - cron: '30 */6 * * *'
+  workflow_run:
+    workflows: ["Actualizar Catálogo y Desplegar a GitHub Pages"]
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -12,11 +13,12 @@ permissions:
   id-token: write
 
 concurrency:
-  group: catalog-translations
-  cancel-in-progress: true
+  group: catalog-pipeline
+  cancel-in-progress: false
 
 jobs:
   sync-translations:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
