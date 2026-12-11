@@ -19,8 +19,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: catalog-update
-  cancel-in-progress: true
+  group: catalog-pipeline
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -65,6 +65,7 @@ jobs:
             echo "No hubo cambios en los catálogos."
           else
             git commit -m "chore(data): auto-update catalog from MAL, LiveChart, Simkl & TMDb [skip ci]"
+            git pull --rebase
             git push
           fi
 
