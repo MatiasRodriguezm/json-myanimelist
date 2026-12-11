@@ -35,7 +35,13 @@ async function fetchJsonWithRetry(url, maxRetries = 3) {
   return null;
 }
 
-function normalizeEpisodes(rawAnime) {
+async function getExpectedEpisodeCount(malId) {
+  const animeData = await Storage.readJsonSafe(path.join(config.paths.anime, `${malId}.json`));
+  const count = Number(animeData?.episodes || animeData?.num_episodes || 0);
+  return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
+}
+
+function normalizeEpisodes(rawAnime, maxEpisodes = 0) {
   if (!rawAnime || rawAnime.single_data === true || !Array.isArray(rawAnime.eps)) {
     return [];
   }
@@ -47,6 +53,9 @@ function normalizeEpisodes(rawAnime) {
     if (!Number.isFinite(ep) || ep <= 0 || !Number.isFinite(score) || score <= 0) {
       continue;
     }
+    if (maxEpisodes > 0 && ep > maxEpisodes) {
+      continue;
+    }
     byEp.set(ep, {
       ep,
       score: Math.round(score * 100) / 100,
@@ -54,6 +63,32 @@ function normalizeEpisodes(rawAnime) {
     });
   }
   return Array.from(byEp.values()).sort((a, b) => a.ep - b.ep);
+}
+
+async function trimExistingProgressionFiles() {
+  const progFiles = await fs.readdir(config.paths.progression);
+  let trimmed = 0;
+  for (const file of progFiles) {
+    if (!file.endsWith(".json")) continue;
+    const id = Number(path.basename(file, ".json"));
+    if (!id || Number.isNaN(id)) continue;
+    const maxEpisodes = await getExpectedEpisodeCount(id);
+    if (maxEpisodes <= 0) continue;
+    const data = await Storage.loadAnimeProgression(id);
+    if (!data || !Array.isArray(data.eps)) continue;
+    const filtered = data.eps.filter((e) => Number(e.ep) > 0 && Number(e.ep) <= maxEpisodes);
+    if (filtered.length !== data.eps.length) {
+      if (filtered.length === 0) {
+        await fs.unlink(path.join(config.paths.progression, file));
+      } else {
+        await Storage.saveAnimeProgression(id, { ...data, eps: filtered });
+      }
+      trimmed++;
+    }
+  }
+  if (trimmed > 0) {
+    console.log(`[ProgressionSync] Recortados episodios extra en ${trimmed} archivos existentes.`);
+  }
 }
 
 async function syncCurrentSeason() {
@@ -69,7 +104,8 @@ async function syncCurrentSeason() {
   for (const anime of list) {
     const malId = Number(anime?.malId);
     if (!malId || Number.isNaN(malId)) continue;
-    const eps = normalizeEpisodes(anime);
+    const maxEpisodes = (await getExpectedEpisodeCount(malId)) || Number(anime?.episodes || 0);
+    const eps = normalizeEpisodes(anime, maxEpisodes);
     if (eps.length === 0) continue;
 
     await Storage.saveAnimeProgression(malId, {
@@ -89,6 +125,7 @@ export async function syncAnimeProgression() {
   console.log(`==================================================`);
 
   await Storage.initDirectories();
+  await trimExistingProgressionFiles();
   await syncCurrentSeason();
 
   const missingMap = (await Storage.readJsonSafe(config.paths.progressionMissingJson)) || {};
@@ -133,7 +170,8 @@ export async function syncAnimeProgression() {
         skippedCount++;
         console.log("- Sin datos en anime-stats");
       } else {
-        const eps = normalizeEpisodes(res.data.anime);
+        const maxEpisodes = (await getExpectedEpisodeCount(id)) || Number(res.data.anime?.episodes || 0);
+        const eps = normalizeEpisodes(res.data.anime, maxEpisodes);
         if (eps.length === 0) {
           missingMap[String(id)] = now;
           skippedCount++;
