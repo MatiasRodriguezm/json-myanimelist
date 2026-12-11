@@ -21,6 +21,8 @@ export const config = {
     data: path.join(rootDir, "data"),
     anime: path.join(rootDir, "data", "anime"),
     reviews: path.join(rootDir, "data", "reviews"),
+    progression: path.join(rootDir, "data", "progression"),
+    progressionMissingJson: path.join(rootDir, "data", "progression_missing.json"),
     genres: path.join(rootDir, "data", "genres"),
     themes: path.join(rootDir, "data", "themes"),
     producersDir: path.join(rootDir, "data", "producers"),

@@ -1,0 +1,172 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { config } from "./config.js";
+import { Storage } from "./storage.js";
+
+const ANIME_STATS_BASE = "https://anime-stats.net/api/v4";
+const DELAY_MS = 350;
+const MISSING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJsonWithRetry(url, maxRetries = 3) {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; AnimeHub-Progression-Sync/1.0)",
+          Accept: "application/json",
+        },
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+      if (res.status === 404) {
+        return { error: true, status: 404 };
+      }
+      console.warn(`[ProgressionSync] HTTP ${res.status} en ${url} (Intento ${attempt}/${maxRetries})`);
+    } catch (err) {
+      console.warn(`[ProgressionSync] Error de red en ${url}: ${err.message} (Intento ${attempt}/${maxRetries})`);
+    }
+    await sleep(attempt * 1200);
+  }
+  return null;
+}
+
+function normalizeEpisodes(rawAnime) {
+  if (!rawAnime || rawAnime.single_data === true || !Array.isArray(rawAnime.eps)) {
+    return [];
+  }
+  const byEp = new Map();
+  for (const item of rawAnime.eps) {
+    const ep = Number(item.id ?? item.episode);
+    const score = Number(item.malRating);
+    const votes = Number(item.malUserScores || 0);
+    if (!Number.isFinite(ep) || ep <= 0 || !Number.isFinite(score) || score <= 0) {
+      continue;
+    }
+    byEp.set(ep, {
+      ep,
+      score: Math.round(score * 100) / 100,
+      votes: Number.isFinite(votes) && votes > 0 ? Math.trunc(votes) : 0,
+    });
+  }
+  return Array.from(byEp.values()).sort((a, b) => a.ep - b.ep);
+}
+
+async function syncCurrentSeason() {
+  console.log("[ProgressionSync] Sincronizando temporada actual desde /anime/current-anime...");
+  const res = await fetchJsonWithRetry(`${ANIME_STATS_BASE}/anime/current-anime`);
+  const list = res?.data?.anime;
+  if (!Array.isArray(list)) {
+    console.warn("[ProgressionSync] No se pudo obtener /anime/current-anime.");
+    return 0;
+  }
+
+  let saved = 0;
+  for (const anime of list) {
+    const malId = Number(anime?.malId);
+    if (!malId || Number.isNaN(malId)) continue;
+    const eps = normalizeEpisodes(anime);
+    if (eps.length === 0) continue;
+
+    await Storage.saveAnimeProgression(malId, {
+      malId,
+      updatedAt: new Date().toISOString(),
+      eps,
+    });
+    saved++;
+  }
+  console.log(`[ProgressionSync] Temporada actual: ${saved} animes actualizados.`);
+  return saved;
+}
+
+export async function syncAnimeProgression() {
+  console.log(`\n==================================================`);
+  console.log(`[ProgressionSync] Iniciando sincronización desde ${ANIME_STATS_BASE}`);
+  console.log(`==================================================`);
+
+  await Storage.initDirectories();
+  await syncCurrentSeason();
+
+  const missingMap = (await Storage.readJsonSafe(config.paths.progressionMissingJson)) || {};
+  const now = Date.now();
+  const files = await fs.readdir(config.paths.anime);
+  const jsonFiles = files.filter((f) => f.endsWith(".json"));
+
+  const pending = [];
+  for (const file of jsonFiles) {
+    const id = Number(path.basename(file, ".json"));
+    if (!id || Number.isNaN(id)) continue;
+    if (Storage.hasAnimeProgression(id)) continue;
+
+    const missingTs = Number(missingMap[String(id)] || 0);
+    if (missingTs > 0 && now - missingTs < MISSING_TTL_MS) {
+      continue;
+    }
+    pending.push(id);
+  }
+
+  const maxPerRun = Number(process.env.PROGRESSION_SYNC_LIMIT || 0);
+  const toProcess = maxPerRun > 0 ? pending.slice(0, maxPerRun) : pending;
+
+  console.log(`[ProgressionSync] ${jsonFiles.length} animes totales, ${pending.length} pendientes. Procesando ${toProcess.length}...`);
+
+  let count = 0;
+  let savedCount = 0;
+  let skippedCount = 0;
+  let errors = 0;
+
+  for (const id of toProcess) {
+    count++;
+    process.stdout.write(`[ProgressionSync] [${count}/${toProcess.length}] MAL ID ${id}... `);
+
+    try {
+      const res = await fetchJsonWithRetry(`${ANIME_STATS_BASE}/anime/show/${id}`);
+      if (!res) {
+        console.log("✗ Error de red");
+        errors++;
+      } else if (res.error || !res.data?.anime) {
+        missingMap[String(id)] = now;
+        skippedCount++;
+        console.log("- Sin datos en anime-stats");
+      } else {
+        const eps = normalizeEpisodes(res.data.anime);
+        if (eps.length === 0) {
+          missingMap[String(id)] = now;
+          skippedCount++;
+          console.log("- Sin progresión por episodio");
+        } else {
+          delete missingMap[String(id)];
+          await Storage.saveAnimeProgression(id, {
+            malId: id,
+            updatedAt: new Date().toISOString(),
+            eps,
+          });
+          savedCount++;
+          console.log(`✓ (${eps.length} eps)`);
+        }
+      }
+    } catch (err) {
+      console.log(`✗ Error: ${err.message}`);
+      errors++;
+    }
+
+    await sleep(DELAY_MS);
+  }
+
+  await Storage.writeJsonAtomic(config.paths.progressionMissingJson, missingMap);
+
+  console.log(`\n==================================================`);
+  console.log(`[ProgressionSync] Finalizado: ${count} procesados, ${savedCount} guardados, ${skippedCount} sin progresión, ${errors} errores.`);
+  console.log(`==================================================\n`);
+}
+
+if (process.argv[1]?.endsWith("progressionSync.js")) {
+  syncAnimeProgression().catch((e) => {
+    console.error("[ProgressionSync] Error fatal:", e);
+    process.exit(1);
+  });
+}
