@@ -43,6 +43,15 @@ export function getNextSeason({ year, season }) {
   }
 }
 
+export function getPreviousSeason({ year, season }) {
+  switch (season.toLowerCase()) {
+    case "winter": return { year: year - 1, season: "fall" };
+    case "spring": return { year, season: "winter" };
+    case "summer": return { year, season: "spring" };
+    default: return { year, season: "summer" };
+  }
+}
+
 export function toSpanishSeason(season) {
   switch (season?.toLowerCase()) {
     case "winter": return "Invierno";

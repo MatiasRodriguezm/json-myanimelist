@@ -2,6 +2,7 @@ import { config } from "./config.js";
 import {
   DISCOVER_SECTIONS,
   getNextSeason,
+  getPreviousSeason,
   getSeasonForDate,
   toSpanishSeason,
 } from "./constants.js";
@@ -13,6 +14,123 @@ import { SimklClient } from "./simklClient.js";
 import { TmdbClient } from "./tmdbClient.js";
 import { fetchPopularYearAnime } from "./popularYearSync.js";
 import { fetchTopProducers } from "./producerSync.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RECENT_RELEASE_WINDOW_DAYS = 21;
+
+function parseIsoDateMs(dateStr) {
+  if (!dateStr || typeof dateStr !== "string") return null;
+  const clean = dateStr.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+  const ms = Date.parse(`${clean}T00:00:00Z`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+export function isRecentlyAiredOrEnded(anime, nowMs = Date.now(), windowDays = RECENT_RELEASE_WINDOW_DAYS) {
+  if (!anime) return false;
+  const endMs = parseIsoDateMs(anime.endDate || anime.end_date);
+  const startMs = parseIsoDateMs(anime.startDate || anime.start_date);
+  const refMs = endMs ?? startMs;
+  if (refMs == null) return false;
+  const diffDays = (nowMs - refMs) / DAY_MS;
+  return diffDays >= -2 && diffDays <= windowDays;
+}
+
+export function shouldReuseMalDetails(existing, incoming, nowMs = Date.now()) {
+  if (!existing || !existing.mal_details_updated_at) return false;
+  const updatedMs = new Date(existing.mal_details_updated_at).getTime();
+  if (Number.isNaN(updatedMs)) return false;
+
+  const effectiveStatus = (incoming?.status || existing?.status || "").toLowerCase();
+  const isFinished = effectiveStatus.includes("finish");
+  const isRecent =
+    isRecentlyAiredOrEnded(incoming, nowMs) ||
+    isRecentlyAiredOrEnded(existing, nowMs);
+
+  const maxMalAge = isRecent
+    ? 1 * DAY_MS
+    : isFinished
+      ? 30 * DAY_MS
+      : 5 * DAY_MS;
+  const malAge = nowMs - updatedMs;
+  if (malAge >= maxMalAge) return false;
+
+  const statusChanged = Boolean(
+    existing?.status &&
+    incoming?.status &&
+    existing.status.toLowerCase() !== incoming.status.toLowerCase()
+  );
+  if (statusChanged) return false;
+
+  const incomingEpisodes = Number(incoming?.episodes ?? incoming?.num_episodes ?? 0);
+  const existingEpisodes = Number(existing?.episodes ?? existing?.num_episodes ?? 0);
+  if (incomingEpisodes > 0 && incomingEpisodes !== existingEpisodes) return false;
+
+  const hasMissingCoreMetadata =
+    !existing?.status ||
+    !Array.isArray(existing?.genres) ||
+    existing.genres.length === 0 ||
+    (isFinished &&
+      (existingEpisodes <= 0 ||
+        (existing?.averageEpisodeDurationSeconds == null && existing?.average_episode_duration == null) ||
+        (isRecent && existing?.score == null && existing?.mean == null)));
+
+  return !hasMissingCoreMetadata;
+}
+
+export function shouldReuseSimklEpisodes(existing, animeData, nowMs = Date.now()) {
+  if (!existing || !Array.isArray(existing.episodes_data) || existing.episodes_data.length === 0) {
+    return false;
+  }
+  const effectiveStatus = (animeData?.status || existing?.status || "").toLowerCase();
+  const isFinished = effectiveStatus.includes("finish");
+  if (!isFinished) return false;
+
+  const expectedEpisodes = Number(animeData?.episodes ?? animeData?.num_episodes ?? 0);
+  if (expectedEpisodes > 0 && existing.episodes_data.length < expectedEpisodes) {
+    return false;
+  }
+
+  const isRecent =
+    isRecentlyAiredOrEnded(animeData, nowMs) ||
+    isRecentlyAiredOrEnded(existing, nowMs);
+  const hasMissingThumbnails = existing.episodes_data.some((ep) => !ep?.thumbnail);
+  if (isRecent && hasMissingThumbnails) {
+    return false;
+  }
+
+  return true;
+}
+
+function mergeEpisodeTranslations(freshEpisodes, existingEpisodes) {
+  if (!Array.isArray(freshEpisodes) || freshEpisodes.length === 0) return freshEpisodes || [];
+  if (!Array.isArray(existingEpisodes) || existingEpisodes.length === 0) return freshEpisodes;
+  const existingByEp = new Map(existingEpisodes.map((ep) => [ep.episode, ep]));
+  return freshEpisodes.map((ep) => {
+    const prev = existingByEp.get(ep.episode);
+    if (prev?.title_es && (!ep.title_es || ep.title_es.trim() === "") && prev.title === ep.title) {
+      return { ...ep, title_es: prev.title_es };
+    }
+    return ep;
+  });
+}
+
+function preserveExistingEnrichment(target, existing) {
+  if (!existing) return target;
+  const sameSynopsis =
+    !target.synopsis ||
+    !existing.synopsis ||
+    target.synopsis.trim() === existing.synopsis.trim();
+  return {
+    ...target,
+    synopsis_es: target.synopsis_es || (sameSynopsis ? existing.synopsis_es || null : null),
+    translations_updated_at: target.translations_updated_at || (sameSynopsis ? existing.translations_updated_at || null : null),
+    characters:
+      Array.isArray(target.characters) && target.characters.length > 0
+        ? target.characters
+        : existing.characters || [],
+  };
+}
 
 export class Collector {
   constructor(
@@ -44,15 +162,20 @@ export class Collector {
       // 1. Calcular temporadas
       const currentSeason = getSeasonForDate();
       const nextSeason = getNextSeason(currentSeason);
+      const previousSeason = getPreviousSeason(currentSeason);
       console.log(`[Collector] Temporada actual: ${currentSeason.season} ${currentSeason.year}`);
       console.log(`[Collector] Próxima temporada: ${nextSeason.season} ${nextSeason.year}`);
 
       // 2. Recolectar Inicio (HomeFeed)
       console.log(`[Collector] Descargando datos de Inicio (Top Ranking, Temporada actual, Próxima y Populares del Año)...`);
-      const [topRankingRes, currentSeasonRes, nextSeasonRes, popularYearData, producersData] = await Promise.all([
+      const [topRankingRes, currentSeasonRes, nextSeasonRes, previousSeasonRes, popularYearData, producersData] = await Promise.all([
         this.mal.getAnimeRanking("all", config.collector.homeRankingLimit),
         this.mal.getSeasonalAnime(currentSeason.year, currentSeason.season, config.collector.seasonLimit),
         this.mal.getSeasonalAnime(nextSeason.year, nextSeason.season, 100),
+        this.mal.getSeasonalAnime(previousSeason.year, previousSeason.season, config.collector.seasonLimit).catch((err) => {
+          console.warn(`[Collector] No se pudo consultar temporada anterior (${previousSeason.season} ${previousSeason.year}):`, err.message);
+          return { data: [] };
+        }),
         fetchPopularYearAnime().catch((err) => {
           console.error("[Collector] Error al sincronizar populares del año:", err.message);
           return { popularAnime: [], title: "Animes Más Populares", targetYear: new Date().getFullYear() };
@@ -62,6 +185,13 @@ export class Collector {
           return [];
         }),
       ]);
+
+      const previousSeasonCarryover = (previousSeasonRes.data || [])
+        .map((item) => toAnimeSummary(item.node, true))
+        .filter((anime) => {
+          const status = (anime?.status || "").toLowerCase();
+          return status === "currently_airing" || isRecentlyAiredOrEnded(anime);
+        });
 
       const topAnime = (topRankingRes.data || []).map((item) => toAnimeSummary(item.node, true));
 
@@ -139,7 +269,7 @@ export class Collector {
       const uniqueAnimeMap = new Map();
 
       // Recopilar animes de Home (prioridad a MAL sobre Jikan/popularYearAnime)
-      for (const anime of [...topAnime, ...seasonalAnime, ...upcomingAnime]) {
+      for (const anime of [...topAnime, ...seasonalAnime, ...upcomingAnime, ...previousSeasonCarryover]) {
         if (anime && anime.id && !uniqueAnimeMap.has(anime.id)) {
           uniqueAnimeMap.set(anime.id, anime);
         }
@@ -175,20 +305,15 @@ export class Collector {
         currentIndex++;
         let animeData = { ...summary };
         const existing = await Storage.loadAnimeDetails(id);
-        const effectiveStatus = existing?.status || animeData.status || "";
+        const nowMs = Date.now();
+        const effectiveStatus = animeData.status || existing?.status || "";
         const isFinished = effectiveStatus.toLowerCase().includes("finish");
 
         // 4.0. Enriquecimiento de Detalles completos de MyAnimeList (related_anime, recommendations, etc.)
-        const malAge = existing?.mal_details_updated_at
-          ? Date.now() - new Date(existing.mal_details_updated_at).getTime()
-          : Infinity;
-        // Finalizados: revalidar cada 30 días. En emisión o próximos: revalidar cada 5 días.
-        const maxMalAge = isFinished ? 30 * 24 * 60 * 60 * 1000 : 5 * 24 * 60 * 60 * 1000;
-        const hasMissingCoreMetadata = !existing?.status || !Array.isArray(existing?.genres) || existing.genres.length === 0;
-        const canReuseMal = existing && existing.mal_details_updated_at && malAge < maxMalAge && !hasMissingCoreMetadata;
+        const canReuseMal = shouldReuseMalDetails(existing, animeData, nowMs);
 
         if (canReuseMal) {
-          animeData = {
+          animeData = preserveExistingEnrichment({
             ...animeData,
             status: animeData.status || existing.status || null,
             season: animeData.season || existing.season || null,
@@ -198,6 +323,8 @@ export class Collector {
             average_episode_duration: animeData.average_episode_duration ?? existing.average_episode_duration ?? null,
             episodes: animeData.episodes ?? existing.episodes ?? null,
             num_episodes: animeData.num_episodes ?? existing.num_episodes ?? null,
+            score: animeData.score ?? existing.score ?? null,
+            mean: animeData.mean ?? existing.mean ?? null,
             genres: Array.isArray(animeData.genres) && animeData.genres.length > 0 ? animeData.genres : (existing.genres || []),
             studios: Array.isArray(animeData.studios) && animeData.studios.length > 0 ? animeData.studios : (existing.studios || []),
             broadcast: animeData.broadcast || existing.broadcast || null,
@@ -214,14 +341,14 @@ export class Collector {
             recommendations: existing.recommendations || [],
             statistics: existing.statistics ?? animeData.statistics,
             mal_details_updated_at: existing.mal_details_updated_at,
-          };
+          }, existing);
           malReusedCount++;
         } else {
           try {
             const rawDetails = await this.mal.getAnimeDetails(id);
             if (rawDetails && rawDetails.id) {
               const fullDetails = toAnimeSummary(rawDetails);
-              animeData = {
+              animeData = preserveExistingEnrichment({
                 ...fullDetails,
                 backdrop_url: existing?.backdrop_url || animeData.backdrop_url || null,
                 logo_url: existing?.logo_url || animeData.logo_url || null,
@@ -231,18 +358,21 @@ export class Collector {
                 episodes_data: existing?.episodes_data || [],
                 specials_data: existing?.specials_data || [],
                 mal_details_updated_at: new Date().toISOString(),
-              };
+              }, existing);
               malEnrichedCount++;
             }
           } catch (malErr) {
             console.warn("[Collector] No se pudieron obtener detalles completos de MAL para anime " + id + " (" + summary.title + "):", malErr.message);
             if (existing) {
-              animeData.related_anime = existing.related_anime || [];
-              animeData.related_manga = existing.related_manga || [];
-              animeData.recommendations = existing.recommendations || [];
-              animeData.background = existing.background || null;
-              animeData.source = existing.source || null;
-              animeData.mal_details_updated_at = existing.mal_details_updated_at || null;
+              animeData = preserveExistingEnrichment({
+                ...animeData,
+                related_anime: existing.related_anime || [],
+                related_manga: existing.related_manga || [],
+                recommendations: existing.recommendations || [],
+                background: existing.background || null,
+                source: existing.source || null,
+                mal_details_updated_at: existing.mal_details_updated_at || null,
+              }, existing);
             }
           }
         }
@@ -252,7 +382,7 @@ export class Collector {
         }
 
         // 4.1. Enriquecimiento de Episodios Simkl
-        if (existing && isFinished && Array.isArray(existing.episodes_data) && existing.episodes_data.length > 0) {
+        if (shouldReuseSimklEpisodes(existing, animeData, nowMs)) {
           animeData.simkl_id = existing.simkl_id || null;
           animeData.episodes_data = existing.episodes_data;
           animeData.specials_data = existing.specials_data || [];
@@ -263,8 +393,14 @@ export class Collector {
             if (simklId) {
               animeData.simkl_id = simklId;
               const { episodes, specials } = await this.simkl.fetchEpisodes(simklId);
-              animeData.episodes_data = episodes;
-              animeData.specials_data = specials;
+              animeData.episodes_data =
+                episodes.length > 0
+                  ? mergeEpisodeTranslations(episodes, existing?.episodes_data)
+                  : (existing?.episodes_data || []);
+              animeData.specials_data =
+                specials.length > 0
+                  ? mergeEpisodeTranslations(specials, existing?.specials_data)
+                  : (existing?.specials_data || []);
               if (episodes.length > 0 || specials.length > 0) {
                 simklEnrichedCount++;
               }
